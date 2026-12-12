@@ -111,8 +111,10 @@ fun ListScreen(vm: MainViewModel) {
                 vm.error != null && vm.fixtures.isEmpty() -> Message("Kunde inte hämta matcher:\n${vm.error}")
                 !vm.loading && vm.fixtures.isEmpty() -> Message("Inga matcher hittades för dagen.")
                 else -> {
+                    val (done, teams) = vm.formProgress()
                     Text(
-                        "${list.size} matcher" + if (list.size != vm.fixtures.size) " (av ${vm.fixtures.size})" else "",
+                        "${list.size} matcher" + (if (list.size != vm.fixtures.size) " (av ${vm.fixtures.size})" else "") +
+                            " · form för $done av $teams lag",
                         style = MaterialTheme.typography.labelMedium,
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
                     )
@@ -304,19 +306,16 @@ private fun SettingsDialog(vm: MainViewModel, onDismiss: () -> Unit) {
                     singleLine = true,
                 )
                 SettingSwitch(
-                    "Hämta form automatiskt för matcher som syns",
+                    if (vm.bigPlan) "Hämta form automatiskt för alla matcher" else "Hämta form automatiskt för matcher som syns",
                     "Av: formen hämtas bara när du öppnar en match.",
                     auto,
                 ) { auto = it }
                 SettingSwitch(
                     "Hämta odds",
-                    "Kostar ett anrop per match som inte startat.",
+                    if (vm.bigPlan) "Hämtas för hela dagen på en gång." else "Kostar ett anrop per match som inte startat.",
                     withOdds,
                 ) { withOdds = it }
-                Text(
-                    "Gratisnivån ger 100 anrop per dag och 10 per minut. Form sparas i 24 h, odds i 6 h.",
-                    style = MaterialTheme.typography.bodySmall,
-                )
+                Text(vm.planText, style = MaterialTheme.typography.bodySmall)
                 TextButton(onClick = { vm.clearCache() }) { Text("Töm cache") }
             }
         },

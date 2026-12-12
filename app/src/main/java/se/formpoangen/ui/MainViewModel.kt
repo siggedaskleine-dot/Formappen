@@ -40,7 +40,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     var fetchOdds by mutableStateOf(prefs.getBoolean("fetch_odds", true))
         private set
 
-    private val repo = Repository(ApiClient { apiKey }, Cache(app))
+    private val repo = Repository(
+        ApiClient(
+            keyProvider = { apiKey },
+            initialDailyLimit = prefs.getInt("daily_limit", 0).takeIf { it > 0 },
+            initialPerMinute = prefs.getInt("per_minute", 0).takeIf { it > 0 },
+        ),
+        Cache(app),
+    )
+
+    /** Större plan (t.ex. Pro): hämta form för alla matcher och odds i klump. */
+    val bigPlan: Boolean get() = (repo.dailyLimit ?: 0) >= BIG_PLAN_DAILY
 
     var date by mutableStateOf(LocalDate.now())
         private set
@@ -55,6 +65,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     var hideFinished by mutableStateOf(false)
     var selected by mutableStateOf<Fixture?>(null)
     var quotaText by mutableStateOf<String?>(null)
+        private set
+    var planText by mutableStateOf(planDescription())
         private set
 
     val forms = mutableStateMapOf<Int, Load<TeamForm>>()
@@ -74,7 +86,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     init {
         repo.prune()
-        viewModelScope.launch { worker() }
+        repeat(WORKERS) { viewModelScope.launch { worker() } }
+        updateQuota()
         load(force = false)
     }
 
@@ -84,6 +97,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             error = null
             try {
                 fixtures = repo.fixtures(date, force)
+                updateQuota()
+                preloadAll()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -100,6 +115,45 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         fixtures = emptyList()
         synchronized(pending) { pending.clear() }
         load(force = false)
+    }
+
+    /** På en stor plan: köa form för alla lag och odds för hela dagen, med låg prioritet. */
+    private fun preloadAll() {
+        if (!bigPlan || !autoFetch) return
+        val day = date
+        val list = fixtures
+        if (fetchOdds) enqueue("odds_date_$day", 0, BACKGROUND) { loadOddsForDate(day, list) }
+        for (f in list) {
+            for (team in listOf(f.home, f.away)) {
+                if (forms[team.id] is Load.Ready) continue
+                enqueue("form_${team.id}", 0, BACKGROUND) { loadForm(team.id) }
+            }
+        }
+    }
+
+    private suspend fun loadOddsForDate(day: java.time.LocalDate, list: List<Fixture>) {
+        try {
+            val found = repo.oddsForDate(day) { page ->
+                page.forEach { (id, o) -> odds[id] = Load.Ready(o) }
+            }
+            if (found.isNotEmpty()) {
+                // Matcher som saknades i dagens oddslista: läs från cache eller markera "inga odds".
+                for (f in list) {
+                    if (f.id in found || odds[f.id] is Load.Ready || !f.isNotStarted) continue
+                    odds[f.id] = Load.Ready(repo.cachedOdds(f.id))
+                }
+            } else {
+                // Redan hämtat tidigare: fyll från cache.
+                for (f in list) {
+                    if (odds[f.id] is Load.Ready || !f.isNotStarted) continue
+                    repo.cachedOdds(f.id)?.let { odds[f.id] = Load.Ready(it) }
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // Faller tillbaka på odds per match när raderna syns.
+        }
     }
 
     /** Raden syns på skärmen: hämta om automatisk hämtning är på eller om datan redan finns i cache. */
@@ -134,7 +188,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             enqueue("form_${team.id}", priority, owner) { loadForm(team.id) }
         }
         if (fetchOdds && odds[f.id] !is Load.Ready && f.isNotStarted) {
-            if (!(cachedOnly && !repo.hasCachedOdds(f.id))) {
+            val skipForBulk = bigPlan && owner != DETAIL && !repo.hasCachedOdds(f.id)
+            if (!skipForBulk && !(cachedOnly && !repo.hasCachedOdds(f.id))) {
                 enqueue("odds_${f.id}", priority - 1, owner) { loadOdds(f.id) }
             }
         }
@@ -161,6 +216,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             }
             if (job == null) {
                 wake.receive()
+                continue
+            }
+            if (job.owners == setOf(BACKGROUND) && (repo.dailyRemaining ?: Int.MAX_VALUE) < RESERVE) {
+                // Spara de sista anropen till matcher du faktiskt tittar på.
+                synchronized(pending) { inFlight -= job.key }
                 continue
             }
             try {
@@ -195,12 +255,35 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun updateQuota() {
-        val rem = repo.dailyRemaining ?: return
         val lim = repo.dailyLimit
-        quotaText = if (lim != null) "$rem/$lim anrop kvar idag" else "$rem anrop kvar idag"
+        val wasBig = (prefs.getInt("daily_limit", 0)) >= BIG_PLAN_DAILY
+        if (lim != null && (lim != prefs.getInt("daily_limit", 0) || repo.perMinute != prefs.getInt("per_minute", 0))) {
+            prefs.edit().putInt("daily_limit", lim).putInt("per_minute", repo.perMinute).apply()
+            // Första gången vi ser att planen är stor: börja hämta allt.
+            if (!wasBig && bigPlan) preloadAll()
+        }
+        planText = planDescription()
+        val rem = repo.dailyRemaining ?: return
+        quotaText = if (lim != null) "$rem av $lim anrop kvar idag" else "$rem anrop kvar idag"
+    }
+
+    private fun planDescription(): String {
+        val lim = repo.dailyLimit
+        return if (lim == null) {
+            "Din plans gränser visas efter första anropet."
+        } else {
+            "Din plan: $lim anrop per dag, ${repo.perMinute} per minut. Form sparas i 24 h, odds i 6 h." +
+                if (lim >= BIG_PLAN_DAILY) " Formen hämtas för alla dagens matcher." else ""
+        }
     }
 
     // ---- Poäng och sortering ----
+
+    /** "Form hämtad för X av Y lag" för dagens lista. */
+    fun formProgress(): Pair<Int, Int> {
+        val teams = fixtures.flatMap { listOf(it.home.id, it.away.id) }.toSet()
+        return teams.count { forms[it] is Load.Ready } to teams.size
+    }
 
     fun scoreOf(teamId: Int): Double? = (forms[teamId] as? Load.Ready)?.value?.score
 
@@ -244,7 +327,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             .putBoolean("auto_fetch", auto)
             .putBoolean("fetch_odds", withOdds)
             .apply()
-        if (keyChanged || fixtures.isEmpty()) load(force = keyChanged)
+        if (keyChanged || fixtures.isEmpty()) load(force = keyChanged) else preloadAll()
     }
 
     fun clearCache() {
@@ -255,5 +338,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     companion object {
         const val DETAIL = -1
+        const val BACKGROUND = -2
+        const val BIG_PLAN_DAILY = 1000
+        const val WORKERS = 4
+        const val RESERVE = 150
     }
 }

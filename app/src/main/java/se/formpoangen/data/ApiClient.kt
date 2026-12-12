@@ -17,17 +17,22 @@ class ApiException(message: String, val rateLimited: Boolean = false) : Exceptio
  * Tunn klient mot API-Football (api-sports v3).
  * Respekterar gratisnivåns gräns på 10 anrop per minut.
  */
-class ApiClient(private val keyProvider: () -> String) {
+class ApiClient(
+    private val keyProvider: () -> String,
+    initialDailyLimit: Int?,
+    initialPerMinute: Int?,
+) {
 
-    /** Kvarvarande anrop idag enligt API:ts svarshuvud, om känt. */
+    /** Gränser och kvarvarande anrop enligt API:ts svarshuvuden (planen styr dem). */
     @Volatile var dailyRemaining: Int? = null
         private set
-    @Volatile var dailyLimit: Int? = null
+    @Volatile var dailyLimit: Int? = initialDailyLimit
+        private set
+    @Volatile var perMinute: Int = initialPerMinute ?: 10
         private set
 
     private val mutex = Mutex()
     private val recentCalls = ArrayDeque<Long>()
-    private val perMinute = 10
 
     suspend fun get(path: String, params: Map<String, String>): String {
         val key = keyProvider().trim()
@@ -78,6 +83,7 @@ class ApiClient(private val keyProvider: () -> String) {
                 val code = conn.responseCode
                 conn.getHeaderField("x-ratelimit-requests-remaining")?.toIntOrNull()?.let { dailyRemaining = it }
                 conn.getHeaderField("x-ratelimit-requests-limit")?.toIntOrNull()?.let { dailyLimit = it }
+                conn.getHeaderField("X-RateLimit-Limit")?.toIntOrNull()?.takeIf { it > 0 }?.let { perMinute = it }
                 if (code == 429) throw ApiException("För många anrop just nu.", rateLimited = true)
                 val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
                     ?.bufferedReader()?.use { it.readText() } ?: ""

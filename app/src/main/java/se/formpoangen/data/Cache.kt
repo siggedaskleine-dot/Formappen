@@ -1,39 +1,42 @@
 package se.formpoangen.data
 
 import android.content.Context
-import org.json.JSONObject
+import java.io.File
 
-/** Enkel diskcache för råa API-svar, med tidsstämpel. */
+/**
+ * Diskcache för API-svar: en fil per nyckel i appens cache-mapp.
+ * Filens ändringstid används som tidsstämpel.
+ */
 class Cache(context: Context) {
-    private val prefs = context.getSharedPreferences("api_cache", Context.MODE_PRIVATE)
+    private val dir = File(context.cacheDir, "api").apply { mkdirs() }
+
+    private fun file(key: String) = File(dir, key.replace(Regex("[^A-Za-z0-9_\\-]"), "_"))
 
     fun get(key: String, maxAgeMs: Long): String? {
-        val raw = prefs.getString(key, null) ?: return null
-        return try {
-            val o = JSONObject(raw)
-            if (System.currentTimeMillis() - o.getLong("t") > maxAgeMs) null else o.getString("b")
-        } catch (e: Exception) {
-            null
-        }
+        val f = file(key)
+        if (!f.exists() || System.currentTimeMillis() - f.lastModified() > maxAgeMs) return null
+        return try { f.readText() } catch (e: Exception) { null }
     }
 
     fun put(key: String, body: String) {
-        val o = JSONObject().put("t", System.currentTimeMillis()).put("b", body)
-        prefs.edit().putString(key, o.toString()).apply()
+        try {
+            val tmp = File(dir, file(key).name + ".tmp")
+            tmp.writeText(body)
+            tmp.renameTo(file(key))
+        } catch (e: Exception) {
+            // Cachen är bara en optimering.
+        }
     }
 
-    /** Tar bort poster äldre än två dygn så att cachen inte växer i evighet. */
+    /** Tar bort filer äldre än två dygn så att cachen inte växer i evighet. */
     fun prune() {
         val now = System.currentTimeMillis()
-        val editor = prefs.edit()
-        prefs.all.forEach { (k, v) ->
-            val t = try { JSONObject(v as String).getLong("t") } catch (e: Exception) { 0L }
-            if (now - t > 48 * HOUR) editor.remove(k)
-        }
-        editor.apply()
+        dir.listFiles()?.forEach { if (now - it.lastModified() > 48 * HOUR) it.delete() }
     }
 
-    fun clear() = prefs.edit().clear().apply()
+    fun clear() {
+        dir.listFiles()?.forEach { it.delete() }
+    }
 
     companion object {
         const val MINUTE = 60_000L

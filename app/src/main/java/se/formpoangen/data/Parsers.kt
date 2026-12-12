@@ -1,5 +1,6 @@
 package se.formpoangen.data
 
+import org.json.JSONArray
 import org.json.JSONObject
 
 object Parsers {
@@ -75,6 +76,21 @@ object Parsers {
             }
         }
         return null
+    }
+
+    /** Minimal JSON i samma format som /odds-svaret, så att cachen hålls liten. */
+    fun oddsBody(o: Odds?): String {
+        val response = JSONArray()
+        if (o != null) {
+            val values = JSONArray()
+                .put(JSONObject().put("value", "Home").put("odd", o.home))
+                .put(JSONObject().put("value", "Draw").put("odd", o.draw))
+                .put(JSONObject().put("value", "Away").put("odd", o.away))
+            val bet = JSONObject().put("id", 1).put("values", values)
+            val bm = JSONObject().put("name", o.bookmaker).put("bets", JSONArray().put(bet))
+            response.put(JSONObject().put("bookmakers", JSONArray().put(bm)))
+        }
+        return JSONObject().put("response", response).toString()
     }
 
     private fun team(o: JSONObject) = Team(o.optInt("id"), o.optString("name"))
